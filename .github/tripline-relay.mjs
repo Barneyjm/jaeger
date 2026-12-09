@@ -164,6 +164,11 @@ async function pullRequest(run, repoFull) {
 		}
 		body = { event: "pull_request", payload: reduce("pull_request", { ...base, action: "synchronize", before, after: head }), files, forced, prFiles: all };
 	} else body = { event: "pull_request", payload: reduce("pull_request", { ...base, action: before ? "reopened" : "opened" }), files: all, forced: false };
+	// Maintainers whose organisation membership is private show up as "CONTRIBUTOR": ask GitHub what access the author has.
+	try {
+		const perm = await gh(`/repos/${repo}/collaborators/${encodeURIComponent(pr.user.login)}/permission`);
+		if (["admin", "maintain", "write"].includes(perm.permission)) body.maintainer = true;
+	} catch {}
 	const fs = await import("node:fs");
 	body.ciPaths = localCiPaths(fs);
 	const subPaths = submodulePaths(fs);
