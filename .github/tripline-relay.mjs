@@ -12,7 +12,9 @@
 //
 // Setup:
 //   1. Save this file in your repository as .github/tripline-relay.mjs
-//   2. Add a repository (or organisation) secret TRIPLINE_KEY: a site key from the tripline portal.
+//   2. In the tripline portal (your site, Trust sources), allow your GitHub account or organisation. No key or secret is
+//      needed: each run proves to tripline which repository it is with a short-lived token signed by GitHub.
+//      (Or use a key instead: a repository secret TRIPLINE_KEY, and TRIPLINE_KEY in env below in place of TRIPLINE_SITE.)
 //   3. Add two workflows. The first does nothing; it only marks that a pull request changed:
 //
 //      # .github/workflows/tripline-pr.yml
@@ -29,7 +31,7 @@
 //        create:
 //        delete:
 //        release: { types: [published] }
-//      permissions: { contents: read, pull-requests: read, checks: write }
+//      permissions: { contents: read, pull-requests: read, checks: write, id-token: write }
 //      jobs:
 //        tripline:
 //          runs-on: ubuntu-latest
@@ -37,7 +39,7 @@
 //            - uses: actions/checkout@v5
 //              with: { sparse-checkout: "/.github/\n/.gitmodules\n/Makefile\n*.mk", sparse-checkout-cone-mode: false }
 //            - run: node .github/tripline-relay.mjs
-//              env: { TRIPLINE_KEY: "${{ secrets.TRIPLINE_KEY }}", GITHUB_TOKEN: "${{ github.token }}" }
+//              env: { TRIPLINE_SITE: "site_...", GITHUB_TOKEN: "${{ github.token }}" }
 //
 // The second workflow always runs from your default branch, never from a pull request, so a contributor cannot change
 // what it sends, and it never checks out or runs a pull request's code. It looks each pull request up through GitHub's
@@ -114,8 +116,20 @@ const names = (files) => (files ?? []).slice(0, 300).map((f) => ({ name: String(
 const SHA = /^[0-9a-f]{40}$/;
 const repoPath = (full) => full.split("/").map(encodeURIComponent).join("/");
 
+/** How this run proves itself to tripline: the site key if there is one, else a GitHub Actions token addressed to tripline
+ * (needs id-token: write) with the site named in TRIPLINE_SITE. The token lasts minutes and is never stored. */
+let auth = null;
+async function credentials() {
+	if (auth) return auth;
+	if (env.TRIPLINE_KEY) return (auth = { authorization: `Bearer ${env.TRIPLINE_KEY}` });
+	if (!env.TRIPLINE_SITE) throw new Error("set TRIPLINE_SITE (your site id) or TRIPLINE_KEY");
+	if (!env.ACTIONS_ID_TOKEN_REQUEST_URL) throw new Error("add id-token: write to the workflow's permissions (or use TRIPLINE_KEY)");
+	const r = await fetch(`${env.ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${encodeURIComponent(HOST)}`, { headers: { authorization: `bearer ${env.ACTIONS_ID_TOKEN_REQUEST_TOKEN}` } });
+	if (!r.ok) throw new Error(`GitHub would not issue a token: ${r.status}`);
+	return (auth = { authorization: `Bearer ${(await r.json()).value}`, "x-tripline-site": env.TRIPLINE_SITE });
+}
 async function tripline(path, body) {
-	const r = await fetch(`${HOST}${path}`, { method: "POST", headers: { authorization: `Bearer ${env.TRIPLINE_KEY}`, "content-type": "application/json", "user-agent": "tripline-relay/2" }, body: JSON.stringify(body), signal: AbortSignal.timeout(15000) });
+	const r = await fetch(`${HOST}${path}`, { method: "POST", headers: { ...(await credentials()), "content-type": "application/json", "user-agent": "tripline-relay/3" }, body: JSON.stringify(body), signal: AbortSignal.timeout(15000) });
 	const out = await r.json().catch(() => ({}));
 	if (!r.ok) throw new Error(`tripline ${r.status}: ${out.detail ?? out.error ?? ""}`);
 	return out;
@@ -199,7 +213,6 @@ async function main() {
 	const fs = await import("node:fs");
 	const raw = JSON.parse(fs.readFileSync(env.GITHUB_EVENT_PATH, "utf8"));
 	const event = env.GITHUB_EVENT_NAME;
-	if (!env.TRIPLINE_KEY) throw new Error("set the TRIPLINE_KEY secret");
 	if (event === "workflow_run") {
 		if (raw.workflow_run?.event !== "pull_request") return;
 		return pullRequest(raw.workflow_run, raw.repository.full_name);
